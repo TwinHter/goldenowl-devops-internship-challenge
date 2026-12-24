@@ -1,0 +1,13 @@
+# Exclude everything by default so non-runtime files (git, CI, IaC, tests, docs, node_modules)
+# never enter the build context or invalidate Docker layer cache.
+*
+**
+
+# Allow only production manifest, lockfile, and runtime application source
+!src/package.json
+!src/package-lock.json
+!src/index.js
+!src/routes
+!src/routes/**
+!src/server
+!src/server/**
