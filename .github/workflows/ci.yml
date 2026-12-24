@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - master
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  security-and-changes:
+    name: Secret Scan & Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      src: ${{ steps.changes.outputs.src }}
+      docker: ${{ steps.changes.outputs.docker }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Trivy secret scan (blocking)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          format: table
+          exit-code: '1'
+          cache: true
+
+      - name: Detect changed paths
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            changed="$(git diff --name-only "${PR_BASE_SHA}...${PR_HEAD_SHA}")"
+          elif git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${PUSH_BEFORE}..${GITHUB_SHA}")"
+          else
+            changed="$(jq -r '.commits[]? | (.added[]?, .modified[]?, .removed[]?)' "${GITHUB_EVENT_PATH}" | sort -u)"
+          fi
+
+          echo "Changed files:"
+          echo "${changed:-<none>}"
+
+          has_match() { grep -Eq "$1" <<< "${changed}" && echo "true" || echo "false"; }
+
+          {
+            echo "src=$(has_match '^(src/|\.github/workflows/ci\.yml$)')"
+            echo "docker=$(has_match '^(src/|Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yml$)')"
+          } >> "${GITHUB_OUTPUT}"
+
+  test-and-lint:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [security-and-changes]
+    if: needs.security-and-changes.outputs.src == 'true'
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint:check
+      - run: npm test
+
+  docker-build-and-scan:
+    name: Docker Build & Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [security-and-changes, test-and-lint]
+    if: >-
+      always() &&
+      needs.security-and-changes.result == 'success' &&
+      (needs.test-and-lint.result == 'success' || needs.test-and-lint.result == 'skipped') &&
+      needs.security-and-changes.outputs.docker == 'true'
+    env:
+      DOCKER_BUILDKIT: 1
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build -t goldenowl-app:ci .
+
+      - name: Container smoke test
+        run: |
+          set -euo pipefail
+          docker run -d --rm --name goldenowl-ci-smoke -p 3000:3000 goldenowl-app:ci
+          trap 'docker rm -f goldenowl-ci-smoke >/dev/null 2>&1 || true' EXIT
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://127.0.0.1:3000/
+
+      - name: Trivy image vulnerability scan (non-blocking)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: goldenowl-app:ci
+          severity: HIGH,CRITICAL
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          cache: true
