@@ -1,8 +1,12 @@
-**/node_modules/
-**/dist
-.git
-npm-debug.log
-.coverage
-.coverage.*
-.env
-.aws
+# Exclude everything by default if building with ./src as context
+*
+**
+
+# Allow only production manifest, lockfile, and runtime application source
+!package.json
+!package-lock.json
+!index.js
+!routes
+!routes/**
+!server
+!server/**
