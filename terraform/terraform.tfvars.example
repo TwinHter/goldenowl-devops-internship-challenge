@@ -1,0 +1,4 @@
+project_id            = "your-dedicated-gcp-project-id"
+domain_name           = "your-domain.com"
+dns_managed_zone_name = "your-cloud-dns-zone-name"
+github_repo           = "your-github-username/goldenowl-devops-internship-challenge"
