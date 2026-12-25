@@ -9,7 +9,7 @@ End-to-end containerized deployment, CI/CD automation, and Terraform IaC on Goog
 | **Live URL (HTTPS)** | https://dang-nguyen-goldenowl.com |
 | **Final Docker Image Size** | **61.9 MB** compressed (`docker images`) / **181.8 MB** uncompressed (`linux/amd64`, `node:22-alpine3.23`) |
 | **Cloud Provider & IaC** | Google Cloud Platform — 100% provisioned with Terraform (`terraform/`) |
-| **CI/CD & Security** | GitHub Actions, Trivy secret & image scans, keyless WIF OIDC, automatic rollback |
+| **CI/CD & Security** | GitHub Actions, Trivy & Gitleaks secret scans, Trivy image scan, keyless WIF OIDC, automatic rollback |
 | **Visual Flow Diagram** | See [Visual Flow Diagram](#visual-flow-diagram) below |
 
 ---
@@ -18,7 +18,7 @@ End-to-end containerized deployment, CI/CD automation, and Terraform IaC on Goog
 
 > Manually created diagram covering both the CI/CD pipeline and the deployed GCP infrastructure (no AI generation).
 
-*Pending final hand-drawn diagram image (e.g. `diagrams/architecture-and-cicd.png`).*
+![CI/CD Pipeline and GCP Architecture](./diagrams/architecture-and-cicd.jpg)
 
 ---
 
@@ -52,16 +52,17 @@ Built with [`Dockerfile`](./Dockerfile) and strict allowlist [`.dockerignore`](.
 
 ### Continuous Integration — [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)
 Triggers automatically on `push` to feature branches (and `master`) and `pull_request` to `master`:
-1. **Secret Scan & Path Detection:** blocking Trivy secret scan on every run + 3-group changed-path detection (`src/`, Docker/CI, docs)
-2. **Lint & Unit Tests:** runs `npm ci`, `npm run lint:check`, and `npm test` (Node 22) when `src/` or workflow files change
-3. **Docker Build, Smoke Test & Trivy Scan:** builds the Docker image, verifies HTTP `200` on container port `8080`, and runs Trivy image vulnerability scanning (`HIGH,CRITICAL`, `--ignore-unfixed`)
+1. **Secret Scan & Path Detection:** blocking Trivy filesystem + Gitleaks git-history secret scans on every run (with Markdown Job Summary) + changed-path detection (`src/`, `docker`, `terraform/`)
+2. **Lint & Unit Tests:** runs `npm ci`, `npm run lint:check`, and `npm test` (Node 22) when `src/` or `ci.yml` changes
+3. **Terraform Format:** runs `terraform fmt -check -recursive -diff` when `terraform/` or `ci.yml` changes
+4. **Docker Build, Smoke Test & Trivy Scan:** builds the Docker image, verifies HTTP `200` on container port `8080`, and publishes a Trivy vulnerability summary (`MEDIUM,HIGH,CRITICAL`, `--ignore-unfixed`) to the GitHub Actions Job Summary
 
-### Continuous Deployment — `.github/workflows/cd.yml`
-Triggers on `push` / merge to `master` (and manual `workflow_dispatch`):
+### Continuous Deployment — [`.github/workflows/cd.yml`](./.github/workflows/cd.yml)
+Triggers on `push` / merge to `master` (when `src/**`, `Dockerfile`, `.dockerignore`, or `cd.yml` changes) and manual `workflow_dispatch`:
 1. Authenticates to GCP via **Workload Identity Federation (keyless OIDC)**
 2. Builds and pushes the `linux/amd64` image to **Artifact Registry** and captures the immutable `@sha256` digest
-3. Deploys the exact digest to **Cloud Run**, runs a post-deploy HTTPS smoke test against `https://dang-nguyen-goldenowl.com` verifying HTTP `200` and `{"message":"Welcome warriors to Golden Owl!"}`
-4. **Automatic Rollback:** if deployment or verification fails, automatically shifts 100% traffic back to the previous healthy Cloud Run revision
+3. Deploys the exact digest to **Cloud Run**, routes 100% traffic (`--to-latest`), and runs a post-deploy HTTPS smoke test verifying HTTP `200` against `https://dang-nguyen-goldenowl.com`
+4. **Automatic Rollback:** if deployment or verification fails, automatically shifts 100% traffic back to the previous healthy Cloud Run revision and publishes the outcome to the Job Summary
 
 ---
 
@@ -83,7 +84,7 @@ terraform plan -out=tfplan
 terraform apply tfplan
 ```
 
-Required GitHub Actions repository variables are printed via `terraform output` (`artifact_registry_url`, `cloud_run_service_name`, `wif_provider_name`, `deploy_service_account_email`, `app_https_url`).
+Required GitHub Actions repository variables (6 total, zero static secrets): `GCP_PROJECT_ID`, `GCP_REGION`, `CLOUD_RUN_SERVICE`, `APP_URL`, `GCP_WIF_PROVIDER`, and `GCP_DEPLOY_SERVICE_ACCOUNT` (values printed via `terraform output`).
 
 ---
 
