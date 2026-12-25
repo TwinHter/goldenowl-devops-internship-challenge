@@ -43,15 +43,22 @@ jobs:
         if: always() && steps.secret-scan.outcome != 'skipped'
         run: |
           set -euo pipefail
-          [[ -f trivy-secret.json ]] || { echo "### Trivy Secret Scan: report missing" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          [[ -f trivy-secret.json ]] || { echo "### Secret Scans: Trivy report missing" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           jq -r '
             [(.Results // [])[] | .Target as $t | (.Secrets // [])[] | "| \(.Severity) | `\($t)` | \(.StartLine // 0) | `\(.RuleID)` |"] as $rows
-            | "### Trivy Secret Scan\n" +
-              if ($rows | length) == 0 then "- **Status:** PASS (0 secrets found)"
-              else "- **Status:** FAIL (\($rows | length) secret(s) detected)\n\n| Severity | File | Line | Rule |\n| --- | --- | ---: | --- |\n" + ($rows | join("\n"))
+            | "### Secret Scans\n" +
+              if ($rows | length) == 0 then "- **Trivy (filesystem):** PASS (0 secrets found)"
+              else "- **Trivy (filesystem):** FAIL (\($rows | length) secret(s) detected)\n\n| Severity | File | Line | Rule |\n| --- | --- | ---: | --- |\n" + ($rows | join("\n"))
               end
           ' trivy-secret.json | tee -a "$GITHUB_STEP_SUMMARY"
           rm -f trivy-secret.json
+
+      - name: Gitleaks git history scan (blocking)
+        run: |
+          set -euo pipefail
+          docker run --rm --user "$(id -u):$(id -g)" -v "${PWD}:/repo:ro" \
+            zricethezav/gitleaks:v8.30.1 git /repo --no-banner --redact
+          echo "- **Gitleaks (git history):** PASS (0 leaks found)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Detect changed paths
         id: changes
