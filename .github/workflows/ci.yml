@@ -23,6 +23,7 @@ jobs:
     outputs:
       src: ${{ steps.changes.outputs.src }}
       docker: ${{ steps.changes.outputs.docker }}
+      terraform: ${{ steps.changes.outputs.terraform }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -31,13 +32,54 @@ jobs:
           persist-credentials: false
 
       - name: Trivy secret scan (blocking)
+        id: secret-scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
           scanners: secret
-          format: table
+          format: json
+          output: trivy-secret.json
           exit-code: '1'
+
+      - name: Publish Trivy secret summary
+        if: always() && steps.secret-scan.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          if [[ ! -f trivy-secret.json ]]; then
+            {
+              echo "### Trivy Secret Scan"
+              echo "- **Status:** ERROR (report not generated)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          count="$(jq '[.Results[]?.Secrets[]?] | length' trivy-secret.json)"
+          {
+            echo "### Trivy Secret Scan"
+            if [[ "$count" -eq 0 ]]; then
+              echo "- **Status:** PASS (0 secrets found)"
+            else
+              echo "- **Status:** FAIL (${count} secret(s) detected)"
+              echo ""
+              echo "| Severity | File | Line | Rule | Title |"
+              echo "| --- | --- | ---: | --- | --- |"
+              jq -r '
+                def clean: tostring | gsub("[|\\r\\n]"; " ");
+                [(.Results // [])[] | .Target as $t | (.Secrets // [])[] | {
+                  sev: (.Severity // "UNKNOWN"),
+                  target: $t,
+                  line: (.StartLine // 0),
+                  rule: (.RuleID // "-"),
+                  title: (.Title // "-")
+                }]
+                | .[]
+                | "| \(.sev | clean) | `\(.target | clean)` | \(.line) | `\(.rule | clean)` | \(.title | clean) |"
+              ' trivy-secret.json
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          rm -f trivy-secret.json
 
       - name: Detect changed paths
         id: changes
@@ -59,6 +101,11 @@ jobs:
             echo "Changed files: <fallback — running full CI>"
             echo "src=true" >> "${GITHUB_OUTPUT}"
             echo "docker=true" >> "${GITHUB_OUTPUT}"
+            if [[ -d terraform ]]; then
+              echo "terraform=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "terraform=false" >> "${GITHUB_OUTPUT}"
+            fi
             exit 0
           fi
 
@@ -70,6 +117,11 @@ jobs:
           {
             echo "src=$(has_match '^(src/|\.github/workflows/ci\.yml$)')"
             echo "docker=$(has_match '^(src/|Dockerfile$|\.dockerignore$|\.github/workflows/ci\.yml$)')"
+            if [[ -d terraform ]]; then
+              echo "terraform=$(has_match '^(terraform/|\.github/workflows/ci\.yml$)')"
+            else
+              echo "terraform=false"
+            fi
           } >> "${GITHUB_OUTPUT}"
 
   test-and-lint:
@@ -95,6 +147,28 @@ jobs:
       - run: npm ci
       - run: npm run lint:check
       - run: npm test
+
+  terraform-fmt:
+    name: Terraform Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [security-and-changes]
+    if: needs.security-and-changes.outputs.terraform == 'true'
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive -diff
 
   docker-build-and-scan:
     name: Docker Build & Scan
@@ -134,7 +208,84 @@ jobs:
         with:
           scan-type: image
           image-ref: ${{ env.IMAGE }}
-          severity: HIGH,CRITICAL
-          format: table
+          severity: MEDIUM,HIGH,CRITICAL
+          format: json
+          output: trivy-image.json
           exit-code: '0'
           ignore-unfixed: true
+
+      - name: Publish Trivy image summary
+        run: |
+          set -euo pipefail
+          if [[ ! -f trivy-image.json ]]; then
+            {
+              echo "### Trivy Image Vulnerability Scan"
+              echo "- **Status:** ERROR (report not generated)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          jq -r --arg image "$IMAGE" '
+            def clean: tostring | gsub("[|\\r\\n]"; " ");
+
+            (.Results // []) as $results
+            | [$results[] | .Target as $t | (.Type // "-") as $type | (.Vulnerabilities // [])[] | {
+                sev: (.Severity // "UNKNOWN"),
+                target: $t,
+                type: $type
+              }] as $vulns
+            | ($vulns | map(select(.sev == "CRITICAL")) | length) as $crit
+            | ($vulns | map(select(.sev == "HIGH")) | length) as $high
+            | ($vulns | map(select(.sev == "MEDIUM")) | length) as $med
+            | ($vulns | length) as $total
+            | "### Trivy Image Vulnerability Scan (`\($image)`)\n\n" +
+              "> Scope: `MEDIUM`, `HIGH`, `CRITICAL` (fixed CVEs only, non-blocking)\n\n" +
+              "| Severity | Count |\n| --- | ---: |\n" +
+              "| CRITICAL | \($crit) |\n" +
+              "| HIGH | \($high) |\n" +
+              "| MEDIUM | \($med) |\n" +
+              "| **Total** | **\($total)** |\n\n" +
+              (if $total == 0 then
+                "No fixed vulnerabilities found.\n"
+              else
+                "#### Breakdown by Target\n\n" +
+                "| Target | Type | CRITICAL | HIGH | MEDIUM | Total |\n| --- | --- | ---: | ---: | ---: | ---: |\n" +
+                (
+                  $results
+                  | map(select((.Vulnerabilities // []) | length > 0))
+                  | map(
+                      (.Vulnerabilities // []) as $v |
+                      "| `\(.Target | clean)` | `\((.Type // "-") | clean)` | " +
+                      "\($v | map(select(.Severity == "CRITICAL")) | length) | " +
+                      "\($v | map(select(.Severity == "HIGH")) | length) | " +
+                      "\($v | map(select(.Severity == "MEDIUM")) | length) | " +
+                      "\($v | length) |"
+                    )
+                  | join("\n")
+                ) + "\n"
+              end)
+          ' trivy-image.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+          jq -r '
+            def clean: tostring | gsub("[|\\r\\n]"; " ");
+            def rank: if . == "CRITICAL" then 0 elif . == "HIGH" then 1 elif . == "MEDIUM" then 2 else 3 end;
+
+            [(.Results // [])[] | .Target as $t | (.Vulnerabilities // [])[] | {
+              sev: (.Severity // "UNKNOWN"),
+              target: $t,
+              pkg: (.PkgName // "-"),
+              id: (.VulnerabilityID // "-"),
+              installed: (.InstalledVersion // "-"),
+              fixed: (.FixedVersion // "-")
+            }]
+            | sort_by([(.sev | rank), .target, .pkg, .id])
+            | if length == 0 then empty else
+                "\n<details>\n<summary>All fixed vulnerabilities (\(length))</summary>\n\n" +
+                "| Severity | Target | Package | CVE | Installed | Fixed |\n" +
+                "| --- | --- | --- | --- | --- | --- |\n" +
+                (map("| \(.sev | clean) | `\(.target | clean)` | `\(.pkg | clean)` | `\(.id | clean)` | `\(.installed | clean)` | `\(.fixed | clean)` |") | join("\n")) +
+                "\n\n</details>\n"
+              end
+          ' trivy-image.json >> "$GITHUB_STEP_SUMMARY"
+
+          rm -f trivy-image.json
