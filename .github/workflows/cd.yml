@@ -1,0 +1,94 @@
+name: CD
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/cd.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cd-master
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, Deploy & Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+      APP_URL: ${{ vars.APP_URL }}
+      IMAGE_REPO: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.CLOUD_RUN_SERVICE }}/${{ vars.CLOUD_RUN_SERVICE }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Configure Docker auth
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_REPO }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy, verify, and rollback on failure
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          prev_rev="$(gcloud run services describe "$CLOUD_RUN_SERVICE" \
+            --region="$GCP_REGION" --project="$GCP_PROJECT_ID" \
+            --format='value(status.traffic[0].revisionName)' --quiet || true)"
+
+          deploy_and_verify() {
+            gcloud run deploy "$CLOUD_RUN_SERVICE" \
+              --image="${IMAGE_REPO}@${IMAGE_DIGEST}" \
+              --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --quiet &&
+            gcloud run services update-traffic "$CLOUD_RUN_SERVICE" \
+              --to-latest --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --quiet &&
+            status="$(curl -fsS --retry 10 --retry-delay 2 --retry-all-errors --max-time 5 \
+              --output /dev/null --write-out '%{http_code}' "$APP_URL")" &&
+            echo "Smoke test HTTP status: ${status}" &&
+            [[ "$status" == "200" ]]
+          }
+
+          if deploy_and_verify; then
+            printf '### CD Summary\n- **Status:** Deployed\n- **URL:** %s\n- **Image:** `%s`\n- **Previous Revision:** `%s`\n' \
+              "$APP_URL" "$IMAGE_DIGEST" "${prev_rev:-none}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [[ -n "$prev_rev" ]]; then
+              echo "Deploy or smoke test failed — rolling back 100% traffic to ${prev_rev}..."
+              gcloud run services update-traffic "$CLOUD_RUN_SERVICE" \
+                --to-revisions="${prev_rev}=100" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --quiet
+              printf '### CD Summary\n- **Status:** Rolled back to `%s`\n- **URL:** %s\n' \
+                "$prev_rev" "$APP_URL" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '### CD Summary\n- **Status:** Failed (no previous revision)\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 1
+          fi
