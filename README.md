@@ -6,7 +6,7 @@ End-to-end containerized deployment, CI/CD automation, and Terraform IaC on Goog
 
 | Deliverable | Value |
 | --- | --- |
-| **Live URL (HTTPS)** | https://dang-nguyen-goldenowl.com |
+| **Live URL (HTTPS)** | https://dang-nguyen-goldenowl.com (health: [`/health`](https://dang-nguyen-goldenowl.com/health)) |
 | **Final Docker Image Size** | **61.9 MB** compressed (`docker images`) / **181.8 MB** uncompressed (`linux/amd64`, `node:22-alpine3.23`) |
 | **Cloud Provider & IaC** | Google Cloud Platform — 100% provisioned with Terraform (`terraform/`) |
 | **CI/CD & Security** | GitHub Actions, Trivy & Gitleaks secret scans, Trivy image scan, keyless WIF OIDC, automatic rollback |
@@ -85,6 +85,46 @@ terraform apply tfplan
 ```
 
 Required GitHub Actions repository variables (6 total, zero static secrets): `GCP_PROJECT_ID`, `GCP_REGION`, `CLOUD_RUN_SERVICE`, `APP_URL`, `GCP_WIF_PROVIDER`, and `GCP_DEPLOY_SERVICE_ACCOUNT` (values printed via `terraform output`).
+
+---
+
+## Verification & Evidence
+
+### Quick Live Checks
+```bash
+# 1. HTTPS root endpoint (HTTP/2 200)
+curl -sS https://dang-nguyen-goldenowl.com/
+# {"message":"Welcome warriors to Golden Owl!"}
+
+# 2. Health check endpoint (HTTP/2 200)
+curl -sS https://dang-nguyen-goldenowl.com/health
+# {"status":"ok"}
+
+# 3. HTTP (:80) -> HTTPS (:443) 301 redirect
+curl -sI http://dang-nguyen-goldenowl.com/ | grep -E "^(HTTP/|Location:)"
+# HTTP/1.1 301 Moved Permanently
+# Location: https://dang-nguyen-goldenowl.com:443/
+```
+
+### 1. Live HTTPS Endpoint
+Served over Google-managed SSL (`ACTIVE`, TLS 1.2+ `MODERN`) through the Global External Application Load Balancer and Cloud DNS (`35.186.212.116`):
+
+![Live HTTPS Endpoint](./assets/live-https-endpoint.png)
+
+### 2. Cloud Run Metrics & Auto Scaling (`goldenowl-app`, `asia-southeast1`)
+GCP Cloud Run observability metrics showing request count, low container latencies (~5–15 ms), CPU (~1–2%) / memory (~25–30%) utilization, and `Container instance count` maintaining the warm `min=1` baseline and scaling out during revision rollout/traffic (`min=1`, `max=5`, `concurrency=20`; direct `*.run.app` access returns `HTTP 404` due to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`):
+
+![Cloud Run Metrics and Auto Scaling](./assets/cloud-run-metrics.jpg)
+
+### 3. GitHub Actions CI & Security Report (`ci.yml`)
+All 4 CI jobs passing (`Secret Scan & Detect Changes`, `Lint & Unit Tests`, `Terraform Format`, and `Docker Build & Scan`) with Job Summary displaying blocking **Trivy (filesystem)** + **Gitleaks (git history)** secret scans (`0` leaks) and **Trivy Image Scan** (`MEDIUM`, `HIGH`, `CRITICAL`, fixed CVEs only) broken down by severity and target:
+
+![GitHub Actions CI and Trivy Summary](./assets/github-actions-ci-summary.jpg)
+
+### 4. GitHub Actions CD Deployment Summary (`cd.yml`)
+Keyless **Workload Identity Federation (OIDC)** build (`linux/amd64` with Buildx GHA cache), immutable `@sha256` digest rollout to Cloud Run, recorded `Previous Revision` (`goldenowl-app-00002-75t`) for automatic traffic rollback on failure, and post-deploy HTTPS `200` verification:
+
+![GitHub Actions CD Deployment Summary](./assets/github-actions-cd-summary.jpg)
 
 ---
 
